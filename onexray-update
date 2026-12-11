@@ -1,0 +1,349 @@
+#!/usr/bin/env bash
+# onexray-update — install or update OneXray (Linux native package) from GitHub releases.
+#
+# Upstream: https://github.com/YuanDevTeam/OneXray
+# Docs:     https://onexray.com/ru/docs/install/
+#
+# What it does:
+#   1. asks GitHub for the latest release tag
+#   2. compares it with the installed pacman package version
+#   3. downloads the right .pkg.tar.zst for this arch, verifies SHA-256
+#   4. installs it with `sudo pacman -U` (package post_install re-applies setcap)
+#
+# Usage: onexray-update [options]
+set -Eeuo pipefail
+
+REPO="YuanDevTeam/OneXray"
+PKGNAME="onexray"
+CORE="/opt/OneXray/OneXrayCore"
+API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+LATEST_URL="https://github.com/${REPO}/releases/latest"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/onexray-update"
+
+CHECK_ONLY=0
+ASSUME_YES=0
+FORCE=0
+SYNC=0
+KEEP=0
+
+if [[ -t 1 ]]; then
+  R=$'\e[0m' B=$'\e[1m' RED=$'\e[31m' GRN=$'\e[32m' YEL=$'\e[33m' CYA=$'\e[36m' DIM=$'\e[2m'
+else
+  R='' B='' RED='' GRN='' YEL='' CYA='' DIM=''
+fi
+
+info() { printf '%s\n' "$*"; }
+note() { printf '%s%s%s\n' "$DIM" "$*" "$R"; }
+warn() { printf '%s warning:%s %s\n' "$YEL" "$R" "$*" >&2; }
+die()  { printf '%s error:%s %s\n' "$RED" "$R" "$*" >&2; exit 1; }
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+  cat <<EOF
+${B}onexray-update${R} — обновление OneXray из GitHub-релизов (Arch/pacman)
+
+${B}Использование:${R}
+  onexray-update [--options]
+
+${B}Опции:${R}
+  -c, --check      только проверить, есть ли новая версия (ничего не скачивать)
+  -y, --yes        не спрашивать подтверждение перед установкой
+  -f, --force      переустановить даже если версия актуальна / приложение запущено
+  -s, --sync       предварительно выполнить 'sudo pacman -Syu' (рекомендует upstream)
+  -k, --keep       не удалять скачанный пакет из кэша после установки
+  -h, --help       эта справка
+
+${B}Примеры:${R}
+  onexray-update --check     # «есть ли обновление?»
+  onexray-update             # обновить, если вышла новая версия
+  onexray-update -fy         # принудительно переустановить текущую версию
+
+${B}Важно (по официальной документации):${R}
+  перед обновлением отключите VPN в OneXray и закройте приложение.
+  capabilities cap_net_admin,cap_net_raw пакет выдаёт Core заново сам.
+  пакет, установленный вручную, не создаёт репозиторий — обновление только так.
+
+${B}GitHub API rate limit:${R}
+  экспортируйте GITHUB_TOKEN, чтобы поднять лимит с 60 до 5000 запросов/час.
+EOF
+}
+
+parse_args() {
+  while (($#)); do
+    case "$1" in
+      -c|--check) CHECK_ONLY=1 ;;
+      -y|--yes)   ASSUME_YES=1 ;;
+      -f|--force) FORCE=1 ;;
+      -s|--sync)  SYNC=1 ;;
+      -k|--keep)  KEEP=1 ;;
+      -h|--help)  usage; exit 0 ;;
+      *) die "неизвестная опция: $1 (см. --help)" ;;
+    esac
+    shift
+  done
+}
+
+detect_arch() {
+  local arch
+  arch="$(uname -m)"
+  case "$arch" in
+    x86_64|amd64)   printf 'x86_64' ;;
+    aarch64|arm64)  printf 'aarch64' ;;
+    *) die "архитектура $arch не поддерживается upstream (есть x86_64 и aarch64)" ;;
+  esac
+}
+
+# --- GitHub ---------------------------------------------------------------
+
+fetch_release_json() {
+  local auth=()
+  [[ -n "${GITHUB_TOKEN:-}" ]] && auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+  curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
+    -H 'Accept: application/vnd.github+json' \
+    -H 'X-GitHub-Api-Version: 2022-11-28' \
+    "${auth[@]}" "$API_URL"
+}
+
+# Fallback: redirect of /releases/latest gives the tag even when the API is rate limited.
+fetch_tag_from_redirect() {
+  local url
+  url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' --max-time 20 "$LATEST_URL")" || return 1
+  [[ "$url" == */tag/* ]] || return 1
+  printf '%s' "${url##*/tag/}"
+}
+
+json_field() { # json_field <top-level-key>  (reads $RELEASE_JSON)
+  local key=$1
+  if have jq; then
+    printf '%s' "$RELEASE_JSON" | jq -r --arg k "$key" '(.[$k] // "") | tostring'
+  else
+    printf '%s' "$RELEASE_JSON" | python3 -c '
+import json, sys
+v = json.load(sys.stdin).get(sys.argv[1])
+print(v if isinstance(v, str) else "")
+' "$key"
+  fi
+}
+
+asset_field() { # asset_field <asset-name> <field>
+  local name=$1 field=$2
+  if have jq; then
+    printf '%s' "$RELEASE_JSON" | jq -r --arg n "$name" --arg f "$field" '
+      (.assets // []) | map(select(.name == $n)) | (first // {}) | (.[$f] // "") | tostring'
+  else
+    printf '%s' "$RELEASE_JSON" | python3 -c '
+import json, sys
+name, field = sys.argv[1], sys.argv[2]
+for a in json.load(sys.stdin).get("assets") or []:
+    if a.get("name") == name:
+        v = a.get(field)
+        print(v if isinstance(v, str) else "")
+        break
+else:
+    print("")
+' "$name" "$field"
+  fi
+}
+
+# --- local system ---------------------------------------------------------
+
+installed_pkgver() { # "" if not installed
+  pacman -Q "$PKGNAME" 2>/dev/null | awk '{print $2}'
+}
+
+app_running() {
+  pgrep -x OneXray >/dev/null 2>&1 && return 0
+  pgrep -f "${CORE}" >/dev/null 2>&1 && return 0
+  ip link show OneXrayTun >/dev/null 2>&1 && return 0
+  return 1
+}
+
+confirm() {
+  (( ASSUME_YES )) && return 0
+  local reply
+  printf '%s%s%s [y/N] ' "$B" "$1" "$R"
+  if ! { read -r reply </dev/tty; } 2>/dev/null; then
+    die "не удалось спросить подтверждение (нет TTY); используйте --yes"
+  fi
+  [[ "$reply" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+download_asset() { # download_asset <url> <dest>
+  local url=$1 dest=$2
+  info "  ${CYA}загрузка${R} $(basename "$dest")"
+  if ! curl -fL --retry 3 --retry-delay 2 --retry-connrefused \
+        --connect-timeout 20 -C - --progress-bar \
+        -o "$dest" "$url"; then
+    return 1
+  fi
+}
+
+verify_sha256() { # verify_sha256 <file> <expected>
+  local file=$1 expected=$2 got
+  got="$(sha256sum "$file" | awk '{print $1}')"
+  if [[ "$got" == "$expected" ]]; then
+    note "  sha256 ok: $got"
+    return 0
+  fi
+  warn "sha256 не совпал"
+  printf '  ожидалось: %s\n  получено:  %s\n' "$expected" "$got" >&2
+  return 1
+}
+
+# --- main -----------------------------------------------------------------
+
+main() {
+  parse_args "$@"
+
+  have curl    || die "нужен curl"
+  have pacman  || die "нужен pacman (этот скрипт для Arch-подобных систем)"
+  have sha256sum || die "нужен coreutils (sha256sum)"
+  have jq || have python3 || die "нужен jq или python3 для разбора ответа GitHub"
+
+  local arch asset tag installed
+  arch="$(detect_arch)"
+  asset="OneXray-linux-${arch}.pkg.tar.zst"
+
+  installed="$(installed_pkgver)"
+  local installed_ver=""
+  [[ -n "$installed" ]] && installed_ver="${installed%-*}"   # отбрасываем pkgrel: 26.12.1-499 -> 26.12.1
+
+  info "${B}OneXray updater${R} ${DIM}(${arch})${R}"
+  if [[ -n "$installed" ]]; then
+    info "  установлено: ${GRN}${installed}${R}"
+  else
+    info "  установлено: ${YEL}нет${R}"
+  fi
+
+  local digest="" url=""
+  if RELEASE_JSON="$(fetch_release_json 2>/dev/null)"; then
+    tag="$(json_field tag_name)"
+    digest="$(asset_field "$asset" digest)"
+    url="$(asset_field "$asset" browser_download_url)"
+  else
+    warn "GitHub API недоступен (лимит запросов?) — пробую через редирект страницы релизов"
+    tag="$(fetch_tag_from_redirect || true)"
+    [[ -n "$tag" ]] || die "не удалось узнать последнюю версию (проверьте сеть/VPN)"
+    warn "нет данных об ассетах: sha256 проверить не получится"
+  fi
+
+  [[ -n "$tag" ]] || die "не удалось определить версию последнего релиза"
+  local latest_ver="${tag#v}"
+  info "  последний:   ${B}${tag}${R}"
+
+  [[ -n "$url" ]] || url="https://github.com/${REPO}/releases/download/${tag}/${asset}"
+
+  if [[ -n "$installed_ver" ]]; then
+    local cmp
+    cmp="$(vercmp "$installed_ver" "$latest_ver")"
+    if (( cmp == 0 )) && (( ! FORCE )); then
+      info ""
+      info "${GRN}Уже последняя версия.${R} Ничего не делаю."
+      note "  (--force — переустановить заново)"
+      exit 0
+    elif (( cmp > 0 )) && (( ! FORCE )); then
+      info ""
+      info "${YEL}Установленная версия новее релиза${R} (${installed_ver} > ${latest_ver}). Ничего не делаю."
+      note "  (--force — откатиться на релиз)"
+      exit 0
+    fi
+  fi
+
+  if (( CHECK_ONLY )); then
+    info ""
+    if [[ -z "$installed_ver" ]]; then
+      info "OneXray не установлен. Доступна версия ${B}${latest_ver}${R}."
+      [[ -n "$digest" ]] && note "  sha256 ${digest#sha256:}"
+      exit 0
+    fi
+    if [[ "${installed_ver}" == "${latest_ver}" ]]; then
+      info "Текущая версия ${B}${latest_ver}${R} и есть последний релиз (с --force будет переустановка)."
+    else
+      info "Доступно обновление: ${YEL}${installed_ver}${R} → ${B}${latest_ver}${R}"
+    fi
+    [[ -n "$digest" ]] && note "  sha256 ${digest#sha256:}"
+    info "Запустите без --check, чтобы установить."
+    exit 0
+  fi
+
+  if app_running && (( ! FORCE )); then
+    warn "OneXray запущен или VPN-туннель поднят."
+    note "  upstream: перед обновлением отключите VPN и закройте OneXray."
+    note "  сделайте это и запустите снова, либо добавьте --force (на свой риск)"
+    exit 1
+  fi
+
+  local action="обновить ${installed_ver} → ${latest_ver}"
+  [[ -z "$installed_ver" ]] && action="установить ${latest_ver}"
+  [[ "${installed_ver}" == "${latest_ver}" ]] && action="переустановить ${latest_ver}"
+  if ! confirm "Скачать и ${action}?"; then
+    info "Отменено."
+    exit 0
+  fi
+
+  if (( SYNC )); then
+    info ""
+    info "${B}Синхронизация пакетов${R} (sudo pacman -Syu)"
+    sudo pacman -Syu --noconfirm || die "pacman -Syu завершился с ошибкой"
+  fi
+
+  mkdir -p "$CACHE_DIR"
+  local dest="${CACHE_DIR}/${asset}"
+  local expected="${digest#sha256:}"
+
+  info ""
+  download_asset "$url" "$dest" || die "не удалось скачать ${asset}"
+
+  if [[ -n "$expected" ]]; then
+    if ! verify_sha256 "$dest" "$expected"; then
+      warn "перекачиваю с нуля"
+      rm -f "$dest"
+      download_asset "$url" "$dest" || die "повторная загрузка не удалась"
+      verify_sha256 "$dest" "$expected" || die "пакет повреждён или подменён — установка отменена"
+    fi
+  else
+    warn "в релизе нет sha256 — проверяю только, что пакет читается pacman'ом"
+    note "  ваш sha256: $(sha256sum "$dest" | awk '{print $1}')"
+  fi
+
+  # sanity check before handing the file to pacman
+  bsdtar -xOf "$dest" .PKGINFO 2>/dev/null | grep -q "^pkgname = ${PKGNAME}$" \
+    || die "это не пакет ${PKGNAME} — установка отменена"
+
+  info ""
+  info "${B}Установка${R} ${dest}"
+  sudo pacman -U --noconfirm "$dest" || die "pacman -U завершился с ошибкой"
+
+  info ""
+  info "${B}Проверка${R}"
+  local now
+  now="$(installed_pkgver)"
+  info "  установлено: ${GRN}${now:-?}${R}"
+  if [[ -f "$CORE" ]] && have getcap; then
+    local caps
+    caps="$(getcap "$CORE" 2>/dev/null || true)"
+    if [[ "$caps" == *cap_net_admin* && "$caps" == *cap_net_raw* ]]; then
+      note "  capabilities ok: ${caps}"
+    else
+      warn "у ${CORE} нет cap_net_admin,cap_net_raw — VPN может не подняться"
+      note "  починить: sudo setcap cap_net_admin,cap_net_raw+eip ${CORE}"
+    fi
+  fi
+
+  if (( ! KEEP )); then
+    rm -f "$dest"
+  else
+    note "  пакет сохранён: ${dest}"
+  fi
+
+  info ""
+  info "${GRN}Готово.${R} Запустите OneXray (${B}OneXray${R}) и подключитесь."
+
+  if have notify-send; then
+    notify-send -a onexray-update -i net.yuandev.onexray \
+      "OneXray обновлён" "${now:-${latest_ver}}" 2>/dev/null || true
+  fi
+}
+
+main "$@"
